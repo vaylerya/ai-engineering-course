@@ -115,6 +115,33 @@ def classify(question: dict, hits, result: dict) -> str:
       5) Иначе -> ok
     """
     # TODO 1: замени заглушку на реализацию по шагам выше
+    answer = result.get("answer", "")
+    sources = result.get("sources", [])
+
+    is_refusal = "В базе нет данных по этому вопросу" in answer
+
+    if not question.get("in_corpus", False):
+        if is_refusal:
+            return "ok"
+        else:
+            return "hallucination"
+
+    if is_refusal:
+        return "over_refusal"
+
+    expected = question.get("expected", [])
+    if isinstance(expected, str):
+        expected = [expected]
+        
+    if expected:
+        source_matched = any(exp in sources for exp in expected)
+        if not source_matched:
+            return "retrieval_error"
+
+    must_contain = question.get("must_contain", "")
+    if must_contain and must_contain.lower() not in answer.lower():
+        return "generation_error"
+    
     return "ok"
 
 
@@ -137,13 +164,48 @@ def llm_judge(question: str, context: str, answer_text: str) -> dict:
       overall_verdict, reason
     """
     # TODO 2: замени заглушку на реальный вызов судьи
-    return {
-        "answer_relevance": "low",
-        "context_relevance": "low",
-        "answer_faithfulness": "low",
-        "overall_verdict": "error",
-        "reason": "TODO 2: llm_judge не реализован",
-    }
+
+    user_msg = (
+        f"ВОПРОС:\n{question}\n\n"
+        f"КОНТЕКСТ:\n{context}\n\n"
+        f"ОТВЕТ АССИСТЕНТА:\n{answer_text}"
+    )
+    
+    messages = [
+        {"role": "system", "content": JUDGE_SYSTEM},
+        {"role": "user", "content": user_msg}
+    ]
+
+    try:
+        creds = (os.getenv("GIGACHAT_CREDENTIALS") or "").strip().strip("\"'")
+        with GigaChat(
+            credentials=creds,
+            scope=os.getenv("GIGACHAT_SCOPE", "GIGACHAT_API_PERS"),
+            verify_ssl_certs=False,
+        ) as client:
+            response = client.chat({
+                "messages": messages,
+                "model": "GigaChat",
+                "temperature": 0.2,
+                "max_tokens": 700,
+            })
+            
+        raw_response = response.choices[0].message.content.strip()
+        
+        start = raw_response.find('{')
+        end = raw_response.rfind('}')
+        
+        if start != -1 and end != -1 and end > start:
+            json_str = raw_response[start:end+1]
+            return json.loads(json_str)
+        else:
+            raise ValueError("Модель вернула ответ без JSON-структуры")
+            
+    except Exception as e:
+        return {
+            "overall_verdict": "error",
+            "reason": str(e)
+        } 
 
 
 # ====================================================================
@@ -334,8 +396,35 @@ def sweep_chunking(client, model, alias: str):
     print("  " + _SEP[:72])
     original = (ingestion.CHUNK_SIZE, ingestion.OVERLAP)
     # TODO 3: перебор здесь
-    ingestion.CHUNK_SIZE, ingestion.OVERLAP = original
 
+    for size, overlap in CHUNK_COMBOS:
+        ingestion.CHUNK_SIZE = size
+        ingestion.OVERLAP = overlap
+
+        result = ingestion.build_index(client, model)
+        
+        if isinstance(result, tuple):
+            manifest = result[0]
+            chunks_count = result[1] if len(result) > 1 else manifest.get("chunks", 0)
+        else:
+            manifest = result
+            chunks_count = manifest.get("chunks_count", manifest.get("chunks", 0))
+
+        counts = run_eval(client, model, alias, verbose=False)
+
+        ok_markup_raw = counts["markup"].get("ok", 0)
+        ok_judge_raw = counts["judge"].get("ok", 0)
+        
+        ok_markup = len(ok_markup_raw) if isinstance(ok_markup_raw, list) else ok_markup_raw
+        ok_judge = len(ok_judge_raw) if isinstance(ok_judge_raw, list) else ok_judge_raw
+        
+        if isinstance(chunks_count, list):
+            chunks_count = len(chunks_count)
+
+        print(f"  {size} / {overlap} | чанков: {chunks_count} | Разметка: {ok_markup} / {in_corpus_total} | Судья: {ok_judge} / {in_corpus_total}")
+    ingestion.CHUNK_SIZE, ingestion.OVERLAP = original
+    ingestion.build_index(client, model)
+    print("\n  Индекс восстановлен на параметрах 600 / 150.")
 
 # ====================================================================
 #  КОНФЛИКТ ВЕРСИЙ ОДНОГО РЕГЛАМЕНТА
@@ -360,7 +449,26 @@ def resolve_conflicts(hits):
     (строки ГГГГ-ММ-ДД сравниваются как даты), остальные выбросить.
     Порядок и score оставшихся точек не менять.
     """
-    return hits
+
+    best_hits = {}
+    
+    for hit in hits:
+        doc_id = hit.payload.get("doc_id", "")
+        base_id = doc_id.replace("-OLD", "")
+        date = hit.payload.get("date", "")
+        
+        if base_id not in best_hits:
+            best_hits[base_id] = hit
+        else:
+            current_best_date = best_hits[base_id].payload.get("date", "")
+            if date > current_best_date:
+                best_hits[base_id] = hit
+
+    best_hit_ids = {id(h) for h in best_hits.values()}
+    
+    final_hits = [hit for hit in hits if id(hit) in best_hit_ids]
+    
+    return final_hits
 
 
 def demo_conflict(client, model, alias: str):
